@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-11-30: Multi Gmail MCP connector outage fixed (expired token gave 500)
+
+The claude.ai connector failed on every call from 2026-11-27 08:00 UTC (last good call 2026-11-26
+15:45); claude.ai showed it as a Cloudflare 502. The service itself was up the whole time.
+Cause: `verifyAccessToken` threw a plain `Error` for an expired token, which the SDK's bearer
+middleware turns into 500. Claude only refreshes or re-authorises on 401, so once its 1-hour
+access token expired it was stuck. New `06-invalid-token-401.patch` throws `InvalidTokenError`.
+Verified after deploy: no token and a bogus token both get 401 with
+`WWW-Authenticate: Bearer error="invalid_token" ... resource_metadata=.../claude-mcp`.
+
 ## 2026-11-13: Umami v2.20.2 -> v3.5.0
 
 Major upgrade, live on https://umami.joeclark.photo. `scripts/setup.sh` now does the whole upgrade

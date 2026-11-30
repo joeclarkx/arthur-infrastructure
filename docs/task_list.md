@@ -99,6 +99,8 @@ joeclark.photo. See Known Issues.
 - [x] `get_attachment_link` (03-attachment-link.patch): signed 1-hour download links instead of save-to-disk. Deployed 2026-10-30, checks passed, APT PDF downloaded via public URL
 - [x] `04-unwrapped-body.patch`: body description tells Claude to write one line per paragraph. Claude was hard-wrapping drafts at ~72 chars, which showed as ragged, half-empty lines on narrow screens. Deployed 2026-11-06. Not enough on its own: text-only drafts open in Gmail's plain-text mode, which hard-wraps on send
 - [x] `05-html-alternative.patch`: drafts carry an HTML part too, so Gmail opens them in rich-text mode. Verified 2026-11-06: test draft sent from Gmail, paragraph reflows with the window, no hard wraps, special characters shown literally
+- [x] `06-invalid-token-401.patch`: expired access tokens get 401, not 500, so Claude refreshes instead of failing. Connector was down 2026-11-27 to 2026-11-30 because of this. Deployed 2026-11-30
+- [ ] Confirm the claude.ai connector works again after the 06 fix; if it still errors, disconnect and reconnect it in claude.ai connector settings
 - [ ] Try `get_attachment_link` from a fresh claude.ai chat (tool list refreshes per session; may need to toggle it on in the connector's tool settings)
 - [ ] Not done from the attachment handoff (optional): per-account switch to disable `send_email`/`create_draft`
 
