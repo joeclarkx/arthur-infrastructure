@@ -1,0 +1,26 @@
+diff --git a/src/mcpOAuth.ts b/src/mcpOAuth.ts
+index 50dc031..1c37354 100644
+--- a/src/mcpOAuth.ts
++++ b/src/mcpOAuth.ts
+@@ -7,6 +7,7 @@ import {
+   InvalidGrantError,
+   InvalidScopeError,
+   InvalidTargetError,
++  InvalidTokenError,
+ } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+ import type {
+   AuthorizationParams,
+@@ -455,11 +456,11 @@ export class MultiGmailOAuthProvider implements OAuthServerProvider {
+   async verifyAccessToken(token: string): Promise<AuthInfo> {
+     const decoded = decodePayload(token);
+     if (!decoded || decoded.type !== 'access' || decoded.expiresAt < Math.floor(Date.now() / 1000)) {
+-      throw new Error('Invalid or expired access token.');
++      throw new InvalidTokenError('Invalid or expired access token.');
+     }
+     const resource = validateResource(new URL(decoded.resource));
+     if (decoded.resource !== resource || !decoded.scopes.includes(MCP_SCOPE)) {
+-      throw new Error('Access token is not valid for this MCP server.');
++      throw new InvalidTokenError('Access token is not valid for this MCP server.');
+     }
+     return {
+       token,
