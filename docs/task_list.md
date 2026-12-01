@@ -37,7 +37,7 @@ Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
 - [x] Dry run from the Android app: marker in **Bcc** is seen over IMAP
 - [x] Accidental Send detected in Sent and alerted (seen in dry run)
 - [x] Live: two replies sent, threaded in Gmail Sent, drafts removed
-- [x] Binned drafts now purged (thread showed "1 message in Bin"); redeploy and confirm
+- [ ] Binned drafts now purged (thread showed "1 message in Bin"); redeploy and confirm
 - [ ] Auto marker `as.reply@` (reply from the address the original was sent to): built and tested
       locally 2026-12-01; redeploy, then reply to a mail sent to billing@ and check the log line
 - [ ] (J) Optional: shorten the delay, e.g. `QUIET_SECONDS=45`, `POLL_SECONDS=10` in
