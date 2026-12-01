@@ -9,7 +9,10 @@ Code and deploy files: `deploy/send-as-relay/`.
 1. Write the mail or reply in Gmail as normal (Android app or browser).
 2. Add a marker address to Bcc (To or Cc also work; Bcc is safest, see below):
    `as.studio@joeclark.photo`, `as.billing@joeclark.photo` or `as.joe@joeclark.photo`.
-   Save them as Gmail contacts ("Send as studio" etc.) so typing "send" finds them.
+   Or `as.reply@joeclark.photo`: it replies from whichever of the three the original was
+   sent to (or sent from, for a follow-up to your own mail), and uses studio@ for new mails or
+   when it cannot tell. The log says which it chose and why.
+   Save them as Gmail contacts ("Send as studio", "Send as auto" etc.) so typing "send" finds them.
    **Add the marker last.** Gmail autosaves while you type, and a marked draft left alone for
    90 seconds goes out.
 3. **Do not press Send.** Leave it in Drafts (back arrow on Android, close the compose window

@@ -85,7 +85,7 @@ class FakeIMAP:
     """Just enough of Gmail's IMAP, with imaplib's response shapes."""
 
     def __init__(self):
-        self.boxes = {"D": {}, "S": {}, "T": {}}
+        self.boxes = {"D": {}, "S": {}, "T": {}, "A": {}}
         self.next_uid = 100
         self.selected = None
         self.fail_append = False
@@ -104,7 +104,7 @@ class FakeIMAP:
         return self.next_uid
 
     def select(self, name, readonly=False):
-        self.selected = {'"D"': "D", '"S"': "S", '"T"': "T"}[name]
+        self.selected = {'"D"': "D", '"S"': "S", '"T"': "T", '"A"': "A"}[name]
         return "OK", [str(len(self.boxes[self.selected])).encode()]
 
     def uid(self, cmd, *args):
@@ -146,11 +146,12 @@ class FakeIMAP:
 def make_relay(tmp, **env):
     base = {"GMAIL_USER": "joe.example@gmail.com", "GMAIL_APP_PASSWORD": "abcd efgh",
             "SMTP_USER": "studio@joeclark.photo", "SMTP_PASSWORD": "x", "QUIET_SECONDS": "60",
-            "STATE_DIR": tmp, "IDENTITIES": ";".join(f"{k}={v}" for k, v in IDS.items())}
+            "STATE_DIR": tmp, "IDENTITIES": ";".join(f"{k}={v}" for k, v in IDS.items()),
+            "AUTO_MARKER": "as.reply@joeclark.photo", "AUTO_DEFAULT": "as.studio@joeclark.photo"}
     base.update(env)
     relay = r.Relay(r.Config(base))
     relay.imap = FakeIMAP()
-    relay.folders = {"Drafts": '"D"', "Sent": '"S"', "Trash": '"T"'}
+    relay.folders = {"Drafts": '"D"', "Sent": '"S"', "Trash": '"T"', "All": '"A"'}
     relay.sent_mail = []
     relay.smtp_send = lambda frm, rcpts, data: relay.sent_mail.append((frm, rcpts, data)) or {}
     return relay
@@ -246,6 +247,87 @@ class RelayFlow(unittest.TestCase):
         relay.check_sent_folder()
         self.assertEqual(len(relay.sent_mail), 1)
         self.assertIn(b"Send was pressed", relay.sent_mail[0][2])
+
+
+def reply_draft(to_id, marker="as.reply@joeclark.photo"):
+    return (f"From: me@gmail.com\r\nTo: client@client.example\r\nBcc: {marker}\r\n"
+            f"In-Reply-To: {to_id}\r\nReferences: <older@x> {to_id}\r\n"
+            "Message-ID: <d1@mail.gmail.com>\r\nSubject: Re: Invoice\r\n\r\nThanks\r\n").encode()
+
+
+class AutoMarker(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.clock = 1000.0
+        patcher = mock.patch.object(r.time, "time", lambda: self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def send(self, relay, raw):
+        relay.imap.add("D", raw)
+        relay.process_drafts()
+        self.clock += 91
+        relay.process_drafts()
+        self.assertEqual(len(relay.sent_mail), 1)
+        return relay.sent_mail[0]
+
+    def test_reply_to_forwarded_mail_sent_to_billing(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("A", b"From: Client <client@client.example>\r\n"
+                            b"To: Joe <Billing@joeclark.photo>\r\n"
+                            b"Delivered-To: me@gmail.com\r\nMessage-ID: <inv1@client.example>\r\n"
+                            b"Subject: Invoice\r\n\r\nx\r\n")
+        frm, rcpts, wire = self.send(relay, reply_draft("<inv1@client.example>"))
+        self.assertEqual(frm, "billing@joeclark.photo")
+        self.assertEqual(rcpts, ["client@client.example"])
+        self.assertNotIn(b"as.reply", wire)
+        self.assertEqual(len(relay.imap.boxes["S"]), 1)
+        self.assertNotIn(b"as.reply", next(iter(relay.imap.boxes["S"].values())))
+
+    def test_follow_up_to_own_sent_mail_keeps_its_address(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("A", b"From: Joe Clark <joe@joeclark.photo>\r\nTo: client@client.example\r\n"
+                            b"Message-ID: <mine@joeclark.photo>\r\nSubject: Hi\r\n\r\nx\r\n")
+        frm, _, _ = self.send(relay, reply_draft("<mine@joeclark.photo>"))
+        self.assertEqual(frm, "joe@joeclark.photo")
+
+    def test_new_message_falls_back_to_default(self):
+        relay = make_relay(self.tmp)
+        raw = (b"From: me@gmail.com\r\nTo: new@client.example\r\nCc: as.reply@joeclark.photo\r\n"
+               b"Subject: Hello\r\n\r\nx\r\n")
+        frm, rcpts, _ = self.send(relay, raw)
+        self.assertEqual((frm, rcpts), ("studio@joeclark.photo", ["new@client.example"]))
+
+    def test_unknown_original_falls_back_to_default(self):
+        relay = make_relay(self.tmp)
+        frm, _, _ = self.send(relay, reply_draft("<gone@client.example>"))
+        self.assertEqual(frm, "studio@joeclark.photo")
+
+    def test_original_to_gmail_only_falls_back_to_default(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("A", b"From: a@b.example\r\nTo: me@gmail.com\r\n"
+                            b"Message-ID: <p@b.example>\r\nSubject: s\r\n\r\nx\r\n")
+        frm, _, _ = self.send(relay, reply_draft("<p@b.example>"))
+        self.assertEqual(frm, "studio@joeclark.photo")
+
+    def test_explicit_marker_wins_and_auto_plus_explicit_fails(self):
+        relay = make_relay(self.tmp)
+        frm, _, _ = self.send(relay, reply_draft("<x@y>", marker="as.joe@joeclark.photo"))
+        self.assertEqual(frm, "joe@joeclark.photo")
+        raw = reply_draft("<x@y>").replace(b"Bcc: as.reply", b"Cc: as.joe@joeclark.photo\r\nBcc: as.reply")
+        with self.assertRaisesRegex(r.PermanentFailure, "more than one"):
+            r.build_outgoing(raw, IDS, "as.reply@joeclark.photo", "x <studio@joeclark.photo>")
+
+    def test_accidental_send_with_auto_marker_is_flagged(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("S", reply_draft("<x@y>"))
+        relay.check_sent_folder()
+        self.assertIn(b"Send was pressed", relay.sent_mail[0][2])
+
+    def test_auto_marker_off_by_default(self):
+        cfg = r.Config({"GMAIL_USER": "u", "GMAIL_APP_PASSWORD": "p", "SMTP_USER": "s",
+                        "SMTP_PASSWORD": "p", "IDENTITIES": "as.a@x=A <a@x>"})
+        self.assertEqual((cfg.auto_marker, cfg.all_markers), ("", {"as.a@x"}))
 
 
 if __name__ == "__main__":

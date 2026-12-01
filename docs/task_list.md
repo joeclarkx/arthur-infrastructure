@@ -38,7 +38,9 @@ Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
 - [x] Accidental Send detected in Sent and alerted (seen in dry run)
 - [x] Live: two replies sent, threaded in Gmail Sent, drafts removed
 - [x] Binned drafts now purged (thread showed "1 message in Bin"); redeploy and confirm
-- [ ] (J) Save the three marker contacts in Gmail; live with it for the second half of December
+- [ ] Auto marker `as.reply@` (reply from the address the original was sent to): built and tested
+      locally 2026-12-01; redeploy, then reply to a mail sent to billing@ and check the log line
+- [ ] (J) Save the marker contacts in Gmail; live with it for the second half of December
 - [ ] (J) In January, once Google removes it, delete the old "Send mail as" entries in Gmail
 
 ### Immediate (post-install)

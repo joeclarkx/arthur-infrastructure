@@ -11,6 +11,9 @@ Once the draft has stayed unchanged for QUIET_SECONDS, this service:
   3. appends the sent copy to Gmail's Sent folder (same thread, Bcc kept),
   4. moves the draft to Trash.
 
+With AUTO_MARKER (e.g. as.reply@joeclark.photo) the From is chosen for you: the identity
+the replied-to message was from or addressed to, else AUTO_DEFAULT.
+
 It also watches Gmail's Sent folder: a message there that still carries a marker
 means Send was pressed by habit, so it went out from gmail.com. That raises an alert.
 
@@ -76,6 +79,15 @@ class Config:
         self.state_dir = env.get("STATE_DIRECTORY", env.get("STATE_DIR", "./state"))
         self.dry_run = env.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
         self.identities = parse_identities(need("IDENTITIES"))
+        # Optional "reply from the address it was sent to" marker, with a fallback identity.
+        self.auto_marker = env.get("AUTO_MARKER", "").strip().lower()
+        self.default_marker = (env.get("AUTO_DEFAULT", "").strip().lower()
+                               or next(iter(self.identities)))
+        if self.auto_marker and ("@" not in self.auto_marker or self.auto_marker in self.identities):
+            raise SystemExit(f"send-as-relay: bad AUTO_MARKER {self.auto_marker!r}")
+        if self.default_marker not in self.identities:
+            raise SystemExit(f"send-as-relay: AUTO_DEFAULT {self.default_marker!r} is not a marker")
+        self.all_markers = set(self.identities) | ({self.auto_marker} if self.auto_marker else set())
 
 
 def parse_identities(spec: str) -> dict[str, str]:
@@ -102,29 +114,37 @@ def header_addresses(msg: EmailMessage, field: str) -> list[tuple[str, str]]:
             email.utils.getaddresses([str(h) for h in msg.get_all(field, [])]) if addr]
 
 
-def markers_in(msg: EmailMessage, identities: dict[str, str]) -> set[str]:
+def markers_in(msg: EmailMessage, markers) -> set[str]:
     found = set()
     for field in ADDRESS_FIELDS:
         for _, addr in header_addresses(msg, field):
-            if addr.lower() in identities:
+            if addr.lower() in markers:
                 found.add(addr.lower())
     return found
 
 
-def build_outgoing(raw: bytes, identities: dict[str, str]) -> tuple[bytes, bytes, str, list[str]]:
-    """Turn a marked draft into (wire bytes without Bcc, sent copy with Bcc, envelope from, rcpts)."""
+def build_outgoing(raw: bytes, identities: dict[str, str], auto_marker: str = "",
+                   auto_from: str = "") -> tuple[bytes, bytes, str, list[str]]:
+    """Turn a marked draft into (wire bytes without Bcc, sent copy with Bcc, envelope from, rcpts).
+
+    auto_from is the From header already chosen for the auto marker, if the draft uses it.
+    """
     msg = email.message_from_bytes(raw, policy=email.policy.default)
-    found = markers_in(msg, identities)
+    markers = set(identities) | ({auto_marker} if auto_marker else set())
+    found = markers_in(msg, markers)
     if not found:
         raise PermanentFailure("no marker address found")
     if len(found) > 1:
         raise PermanentFailure("more than one marker address: " + ", ".join(sorted(found)))
-    from_header = identities[found.pop()]
+    marker = found.pop()
+    from_header = auto_from if marker == auto_marker else identities[marker]
+    if not from_header:
+        raise PermanentFailure("no From address resolved for the auto marker")
     from_addr = email.utils.parseaddr(from_header)[1]
 
     recipients: list[str] = []
     for field in ADDRESS_FIELDS:
-        keep = [(n, a) for n, a in header_addresses(msg, field) if a.lower() not in identities]
+        keep = [(n, a) for n, a in header_addresses(msg, field) if a.lower() not in markers]
         del msg[field]
         if keep:
             msg[field] = ", ".join(email.utils.formataddr(pair) for pair in keep)
@@ -157,14 +177,14 @@ def summary(raw: bytes) -> str:
 # --------------------------------------------------------------------------- IMAP helpers
 
 def parse_list(lines: list[bytes]) -> dict[str, str]:
-    """Map special-use flags (\\Drafts, \\Sent, \\Trash) to quoted mailbox names."""
+    """Map special-use flags (\\Drafts, \\Sent, \\Trash, \\All) to quoted mailbox names."""
     folders: dict[str, str] = {}
     for line in lines:
         m = LIST_RE.match(line or b"")
         if not m:
             continue
         for flag in m.group("flags").split():
-            if flag in (b"\\Drafts", b"\\Sent", b"\\Trash"):
+            if flag in (b"\\Drafts", b"\\Sent", b"\\Trash", b"\\All"):
                 folders[flag.decode()[1:]] = m.group("name").decode()
     return folders
 
@@ -285,7 +305,7 @@ class Relay:
         candidates = []
         for uid, headers in parse_fetch(data):
             msg = email.message_from_bytes(headers, policy=email.policy.default)
-            if markers_in(msg, self.cfg.identities):
+            if markers_in(msg, self.cfg.all_markers):
                 candidates.append(uid)
         drafts = []
         for uid in candidates:
@@ -319,8 +339,14 @@ class Relay:
 
     def send_draft(self, uid: int, raw: bytes, fp: str) -> None:
         desc = summary(raw)
+        auto_from = ""
+        draft = email.message_from_bytes(raw, policy=email.policy.default)
+        if self.cfg.auto_marker and markers_in(draft, {self.cfg.auto_marker}):
+            auto_from, why = self.resolve_auto(draft)
+            log.info("auto marker on %s: using %s (%s)", desc, email.utils.parseaddr(auto_from)[1], why)
         try:
-            wire, sent_copy, from_addr, rcpts = build_outgoing(raw, self.cfg.identities)
+            wire, sent_copy, from_addr, rcpts = build_outgoing(
+                raw, self.cfg.identities, self.cfg.auto_marker, auto_from)
         except PermanentFailure as exc:
             self.fail(fp, desc, str(exc))
             return
@@ -378,6 +404,39 @@ class Relay:
         except FileNotFoundError:
             pass
 
+    def resolve_auto(self, draft: EmailMessage) -> tuple[str, str]:
+        """Pick the identity the replied-to message was from or sent to. Returns (From, reason)."""
+        assert self.imap
+        default = self.cfg.identities[self.cfg.default_marker]
+        msgid_re = r"<[^<>\s\"\\]+>"
+        ids = re.findall(msgid_re, str(draft.get("In-Reply-To", "")))
+        ids = ids or re.findall(msgid_re, str(draft.get("References", "")))[-1:]
+        if not ids:
+            return default, "new message, not a reply"
+        if "All" not in self.folders:
+            return default, "All Mail folder not found"
+        by_addr = {email.utils.parseaddr(f)[1].lower(): f for f in self.cfg.identities.values()}
+        try:
+            self.imap.select(self.folders["All"], readonly=True)
+            typ, data = self.imap.uid("SEARCH", "HEADER", "Message-ID", f'"{ids[0]}"')
+            uids = data[0].split() if typ == "OK" and data and data[0] else []
+            if not uids:
+                return default, "replied-to message not found"
+            typ, data = self.imap.uid("FETCH", uids[-1].decode(), "(UID BODY.PEEK[HEADER.FIELDS "
+                                      "(FROM TO CC DELIVERED-TO X-ORIGINAL-TO X-FORWARDED-TO)])")
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error as exc:
+            return default, f"lookup failed: {exc}"
+        for _, headers in parse_fetch(data):
+            orig = email.message_from_bytes(headers, policy=email.policy.default)
+            # From first: a follow-up to your own sent mail keeps its address.
+            for field in ("From", "To", "Cc", "Delivered-To", "X-Original-To", "X-Forwarded-To"):
+                for _, addr in header_addresses(orig, field):
+                    if addr.lower() in by_addr:
+                        return by_addr[addr.lower()], f"replied-to message {field}"
+        return default, "replied-to message not addressed to any identity"
+
     def draft_message_id(self, uid: int) -> str:
         assert self.imap
         typ, data = self.imap.uid("FETCH", str(uid), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
@@ -425,7 +484,7 @@ class Relay:
             "(UID BODY.PEEK[HEADER.FIELDS (TO CC BCC SUBJECT MESSAGE-ID DATE)])")
         for _, headers in parse_fetch(data):
             msg = email.message_from_bytes(headers, policy=email.policy.default)
-            if not markers_in(msg, self.cfg.identities):
+            if not markers_in(msg, self.cfg.all_markers):
                 continue
             key = str(msg.get("Message-ID", "")) or hashlib.sha256(headers).hexdigest()
             if key in self.state.alerted:
@@ -493,8 +552,9 @@ def main(argv: list[str]) -> int:
                             msg.as_bytes(policy=email.policy.SMTP))
             log.info("sent test from %s", from_header)
         return 0
-    log.info("starting%s: %d identities, quiet %ss, poll %ss",
+    log.info("starting%s: %d identities%s, quiet %ss, poll %ss",
              " in DRY RUN" if cfg.dry_run else "", len(cfg.identities),
+             f", auto marker {cfg.auto_marker}" if cfg.auto_marker else "",
              cfg.quiet_seconds, cfg.poll_seconds)
     relay.run()
     return 0

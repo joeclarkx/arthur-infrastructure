@@ -21,6 +21,9 @@ if [ ! -f "$ENV_FILE" ]; then
   echo "Created $ENV_FILE. Fill in GMAIL_USER, GMAIL_APP_PASSWORD and SMTP_PASSWORD, then rerun."
 fi
 
+# Settings added after first install: append if missing, never touch existing values.
+grep -q '^AUTO_MARKER=' "$ENV_FILE" || printf '\n# Reply from the address the original was sent to.\nAUTO_MARKER=as.reply@joeclark.photo\nAUTO_DEFAULT=as.studio@joeclark.photo\n' >> "$ENV_FILE"
+
 install -m 644 "$HERE/send-as-relay.service" /etc/systemd/system/send-as-relay.service
 systemctl daemon-reload
 systemctl enable --quiet send-as-relay
