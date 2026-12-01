@@ -38,8 +38,17 @@ Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
 - [x] Accidental Send detected in Sent and alerted (seen in dry run)
 - [x] Live: two replies sent, threaded in Gmail Sent, drafts removed
 - [ ] Binned drafts now purged (thread showed "1 message in Bin"); redeploy and confirm
-- [ ] Auto marker `as.reply@` (reply from the address the original was sent to): built and tested
-      locally 2026-12-01; redeploy, then reply to a mail sent to billing@ and check the log line
+- [x] Auto marker `as.reply@` (reply from the address the original was sent to): deployed and
+      confirmed by Joe 2026-12-01
+- [ ] **Per-address signatures in the relay** (replaces Gmail switching signature with the From
+      address, which goes with "Send as" in January). The relay appends the identity's HTML
+      signature (and a plain-text version) at send time, above the quoted text in replies, so
+      it works with `as.reply@` and on the phone. Source: joeclark-prod
+      `joeclark.photo/design-system/email-signature.html` (long + simple variants). Waiting on:
+      (J) screenshot of Gmail Settings > Signature showing which signature belongs to which address,
+      new mail vs replies, and "insert before quoted text". Before January, (J) save copies of the
+      current Gmail signatures. On go-live, set Gmail's own signature to "No signature" (web and
+      Android app) so mail does not get two.
 - [ ] (J) Optional: shorten the delay, e.g. `QUIET_SECONDS=45`, `POLL_SECONDS=10` in
       `/etc/send-as-relay.env`, then restart (command in the 2026-12-01 session; no redeploy needed)
 - [ ] Tag the release (`send-as-relay-v1.0`) once the `as.reply@` test and the Bin purge are confirmed
