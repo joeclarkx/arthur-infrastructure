@@ -30,14 +30,16 @@ joeclark.photo. See Known Issues.
 ## To Do
 
 ### send-as-relay (Gmail "Send as" replacement, before January 2027)
-Built and tested locally 2026-12-01, not yet deployed. Runbook: `docs/send-as-relay.md`.
-- [ ] (J) Create a Gmail app password and have the Private Email password for studio@ ready
-- [ ] Deploy with `DRY_RUN=1`, fill in `/etc/send-as-relay.env`, rerun deploy
-- [ ] `--test-identities`: confirm Private Email sends as billing@ and joe@ and DKIM/DMARC pass
-- [ ] Dry run from the Android app: confirm a marker in **Bcc** is seen over IMAP (else use Cc)
-- [ ] Go live (`DRY_RUN=0`), check threading of the Sent copy, attachment, draft removal, alert on Send
+Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
+- [x] Gmail app password and studio@ password in `/etc/send-as-relay.env`
+- [x] `--check`: Gmail IMAP (Drafts/Sent/Bin found) and Private Email SMTP login OK
+- [x] `--test-identities`: studio@, billing@, joe@ all send; SPF, DKIM, DMARC pass
+- [x] Dry run from the Android app: marker in **Bcc** is seen over IMAP
+- [x] Accidental Send detected in Sent and alerted (seen in dry run)
+- [x] Live: two replies sent, threaded in Gmail Sent, drafts removed
+- [x] Binned drafts now purged (thread showed "1 message in Bin"); redeploy and confirm
 - [ ] (J) Save the three marker contacts in Gmail; live with it for the second half of December
-- [ ] After go-live: log in CHANGELOG, tag
+- [ ] (J) In January, once Google removes it, delete the old "Send mail as" entries in Gmail
 
 ### Immediate (post-install)
 - [ ] Umami MCP: create an API key (Settings -> API keys), then register `https://umami.joeclark.photo/mcp` in Claude Code with header `Authorization: Bearer umami_<key>`. `/mcp` is enabled on the server (401 without a key)

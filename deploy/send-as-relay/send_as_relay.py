@@ -365,15 +365,41 @@ class Relay:
             self.state.save()
         if uid is not None:
             self.imap.select(self.folders["Drafts"])
+            msgid = self.draft_message_id(uid)
             typ, _ = self.imap.uid("MOVE", str(uid), self.folders["Trash"])
             if typ != "OK":
                 raise RuntimeError("moving the draft to Trash failed")
+            if msgid:
+                self.purge_from_trash(msgid)
         entry["done"] = True
         self.state.save()
         try:
             os.remove(path)
         except FileNotFoundError:
             pass
+
+    def draft_message_id(self, uid: int) -> str:
+        assert self.imap
+        typ, data = self.imap.uid("FETCH", str(uid), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        for _, headers in parse_fetch(data):
+            msgid = str(email.message_from_bytes(headers, policy=email.policy.default)
+                        .get("Message-ID", "")).strip()
+            if re.fullmatch(r"<[^<>\s\"\\]+>", msgid):
+                return msgid
+        return ""
+
+    def purge_from_trash(self, msgid: str) -> None:
+        """Delete the binned draft for good, or Gmail shows "1 message in Bin" on the thread."""
+        assert self.imap
+        try:
+            self.imap.select(self.folders["Trash"])
+            typ, data = self.imap.uid("SEARCH", "HEADER", "Message-ID", f'"{msgid}"')
+            uids = data[0].split() if typ == "OK" and data and data[0] else []
+            if uids:
+                self.imap.uid("STORE", b",".join(uids).decode(), "+FLAGS", "(\\Deleted)")
+                self.imap.expunge()
+        except imaplib.IMAP4.error as exc:
+            log.warning("draft left in Bin, could not purge it: %s", exc)
 
     def fail(self, fp: str, desc: str, reason: str) -> None:
         self.state.failed[fp] = time.time()

@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-01: send-as-relay live on Arthur
+
+Replaces Gmail's "Send mail as" for studio@, billing@ and joe@joeclark.photo, which Google
+removes for non-Google addresses in January 2027. Runbook: `docs/send-as-relay.md`.
+
+- Marked Gmail drafts (`as.studio@`, `as.billing@`, `as.joe@joeclark.photo` in To/Cc/Bcc) are
+  sent through Private Email SMTP (587) after 90s unchanged, filed in Gmail Sent, draft purged
+- systemd unit `send-as-relay` (user `sendas`, sandboxed), Python standard library only
+- Secrets in `/etc/send-as-relay.env` (root, 600, not in git); Gmail via app password
+- Verified: identities pass SPF/DKIM/DMARC, Bcc marker seen from the Android app, live replies
+  threaded correctly, accidental Send alert fires
+- Follow-up same day: binned drafts are purged so threads no longer show "1 message in Bin"
+
 ## 2026-11-30: Multi Gmail MCP connector outage fixed (expired token gave 500)
 
 The claude.ai connector failed on every call from 2026-11-27 08:00 UTC (last good call 2026-11-26

@@ -15,7 +15,8 @@ Code and deploy files: `deploy/send-as-relay/`.
 3. **Do not press Send.** Leave it in Drafts (back arrow on Android, close the compose window
    on the web).
 4. About 90 seconds later it is sent from that address through Private Email. A copy
-   appears in Gmail's Sent folder in the same conversation, and the draft goes to the bin.
+   appears in Gmail's Sent folder in the same conversation, and the draft is deleted for good
+   (moved to the Bin and purged there, so the thread shows no "message in Bin").
 
 Undo: within the 90 seconds, open the draft and remove the marker, or delete the draft. Any
 edit restarts the timer.

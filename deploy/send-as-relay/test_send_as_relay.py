@@ -89,6 +89,14 @@ class FakeIMAP:
         self.next_uid = 100
         self.selected = None
         self.fail_append = False
+        self.deleted = set()
+
+    def expunge(self):
+        for box, u in list(self.deleted):
+            if box == self.selected:
+                self.boxes[box].pop(u, None)
+                self.deleted.discard((box, u))
+        return "OK", [None]
 
     def add(self, box, raw):
         self.next_uid += 1
@@ -102,7 +110,14 @@ class FakeIMAP:
     def uid(self, cmd, *args):
         box = self.boxes[self.selected]
         if cmd == "SEARCH":
+            if args[0] == "HEADER":
+                want = args[2].strip('"')
+                return "OK", [b" ".join(str(u).encode() for u, raw in box.items()
+                                        if str(parse(raw)["Message-ID"]) == want)]
             return "OK", [b" ".join(str(u).encode() for u in box)]
+        if cmd == "STORE":
+            self.deleted |= {(self.selected, int(u)) for u in args[0].split(",")}
+            return "OK", [None]
         if cmd == "FETCH":
             uids = list(box) if args[0] == "1:*" else [int(u) for u in args[0].split(",")]
             out = []
@@ -110,6 +125,7 @@ class FakeIMAP:
                 raw = box[u]
                 if "HEADER.FIELDS" in args[1]:
                     wanted = re.search(r"\(([A-Z -]+)\)\]", args[1]).group(1).split()
+                    wanted = ["Message-ID" if w == "MESSAGE-ID" else w for w in wanted]
                     msg = parse(raw)
                     raw = b"".join(f"{k}: {msg[k]}\r\n".encode() for k in wanted if msg[k]) + b"\r\n"
                 out += [(f"{i + 1} (UID {u} BODY[] {{{len(raw)}}}".encode(), raw), b")"]
@@ -163,7 +179,7 @@ class RelayFlow(unittest.TestCase):
         self.assertEqual(len(relay.sent_mail), 1)
         self.assertEqual(len(imap.boxes["D"]), 1)  # unmarked draft untouched
         self.assertEqual(len(imap.boxes["S"]), 1)
-        self.assertEqual(len(imap.boxes["T"]), 1)
+        self.assertEqual(len(imap.boxes["T"]), 0)  # purged, not left in the Bin
         relay.process_drafts()
         self.assertEqual(len(relay.sent_mail), 1)  # never twice
 
