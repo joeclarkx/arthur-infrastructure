@@ -51,7 +51,8 @@ and SMTP and lists marked drafts) before starting the service.
 
 ## First-time verification (in this order)
 
-1. Identities: `ssh hetzner "set -a; . /etc/send-as-relay.env; python3 /opt/send-as-relay/send_as_relay.py --test-identities"`.
+1. Identities (the env file is systemd syntax, not shell: never `source` it):
+   `ssh hetzner "systemd-run --quiet --wait --pipe --collect -p User=sendas -p EnvironmentFile=/etc/send-as-relay.env -p StateDirectory=send-as-relay /usr/bin/python3 /opt/send-as-relay/send_as_relay.py --test-identities"`.
    Three test mails arrive in Gmail. In each, Show original: From is right, DKIM and DMARC pass.
    If Private Email refuses billing@ or joe@, they are not set up as aliases that may send.
 2. Dry run: with `DRY_RUN=1`, make a marked draft on the phone. `journalctl -u send-as-relay -f`
