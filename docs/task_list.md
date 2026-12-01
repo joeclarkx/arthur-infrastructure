@@ -40,6 +40,9 @@ Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
 - [x] Binned drafts now purged (thread showed "1 message in Bin"); redeploy and confirm
 - [ ] Auto marker `as.reply@` (reply from the address the original was sent to): built and tested
       locally 2026-12-01; redeploy, then reply to a mail sent to billing@ and check the log line
+- [ ] (J) Optional: shorten the delay, e.g. `QUIET_SECONDS=45`, `POLL_SECONDS=10` in
+      `/etc/send-as-relay.env`, then restart (command in the 2026-12-01 session; no redeploy needed)
+- [ ] Tag the release (`send-as-relay-v1.0`) once the `as.reply@` test and the Bin purge are confirmed
 - [ ] (J) Save the marker contacts in Gmail; live with it for the second half of December
 - [ ] (J) In January, once Google removes it, delete the old "Send mail as" entries in Gmail
 
