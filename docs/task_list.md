@@ -29,6 +29,16 @@ joeclark.photo. See Known Issues.
 
 ## To Do
 
+### send-as-relay (Gmail "Send as" replacement, before January 2027)
+Built and tested locally 2026-12-01, not yet deployed. Runbook: `docs/send-as-relay.md`.
+- [ ] (J) Create a Gmail app password and have the Private Email password for studio@ ready
+- [ ] Deploy with `DRY_RUN=1`, fill in `/etc/send-as-relay.env`, rerun deploy
+- [ ] `--test-identities`: confirm Private Email sends as billing@ and joe@ and DKIM/DMARC pass
+- [ ] Dry run from the Android app: confirm a marker in **Bcc** is seen over IMAP (else use Cc)
+- [ ] Go live (`DRY_RUN=0`), check threading of the Sent copy, attachment, draft removal, alert on Send
+- [ ] (J) Save the three marker contacts in Gmail; live with it for the second half of December
+- [ ] After go-live: log in CHANGELOG, tag
+
 ### Immediate (post-install)
 - [ ] Umami MCP: create an API key (Settings -> API keys), then register `https://umami.joeclark.photo/mcp` in Claude Code with header `Authorization: Bearer umami_<key>`. `/mcp` is enabled on the server (401 without a key)
 - [ ] v3.5.0 notes the seeded admin password must be changed (Settings -> Security); confirm it is not still `umami`

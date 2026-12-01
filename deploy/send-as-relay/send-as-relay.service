@@ -1,0 +1,38 @@
+# systemd unit for send-as-relay on Arthur. Installed by deploy.sh.
+# State (sent log, crash-safe copies) lives in /var/lib/send-as-relay/.
+
+[Unit]
+Description=Gmail drafts to custom-domain Send As relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sendas
+Group=sendas
+EnvironmentFile=/etc/send-as-relay.env
+StateDirectory=send-as-relay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/send-as-relay
+ExecStart=/usr/bin/python3 -u /opt/send-as-relay/send_as_relay.py
+Restart=always
+RestartSec=30
+UMask=0077
+MemoryMax=256M
+
+# Sandbox: read-only system, no home dirs, no privilege gain, outbound network only.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
