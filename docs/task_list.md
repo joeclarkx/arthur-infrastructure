@@ -51,7 +51,7 @@ Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
       Android app) so mail does not get two.
 - [ ] (J) Optional: shorten the delay, e.g. `QUIET_SECONDS=45`, `POLL_SECONDS=10` in
       `/etc/send-as-relay.env`, then restart (command in the 2026-12-01 session; no redeploy needed)
-- [x] Tagged `send-as-relay-v1.0`
+- [ ] (J) Tag the release (this session could not push tags): `git pull && git tag -a send-as-relay-v1.0 -m "send-as-relay v1.0" && git push origin send-as-relay-v1.0`
 - [ ] (J) Save the marker contacts in Gmail; live with it for the second half of December
 - [ ] (J) In January, once Google removes it, delete the old "Send mail as" entries in Gmail
 
