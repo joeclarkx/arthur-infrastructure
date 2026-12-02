@@ -37,7 +37,7 @@ Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
 - [x] Dry run from the Android app: marker in **Bcc** is seen over IMAP
 - [x] Accidental Send detected in Sent and alerted (seen in dry run)
 - [x] Live: two replies sent, threaded in Gmail Sent, drafts removed
-- [ ] Binned drafts now purged (thread showed "1 message in Bin"); redeploy and confirm
+- [x] Binned drafts now purged (thread showed "1 message in Bin"); deployed and confirmed 2026-12-01
 - [x] Auto marker `as.reply@` (reply from the address the original was sent to): deployed and
       confirmed by Joe 2026-12-01
 - [ ] **Per-address signatures in the relay** (replaces Gmail switching signature with the From
@@ -51,7 +51,7 @@ Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
       Android app) so mail does not get two.
 - [ ] (J) Optional: shorten the delay, e.g. `QUIET_SECONDS=45`, `POLL_SECONDS=10` in
       `/etc/send-as-relay.env`, then restart (command in the 2026-12-01 session; no redeploy needed)
-- [ ] Tag the release (`send-as-relay-v1.0`) once the `as.reply@` test and the Bin purge are confirmed
+- [x] Tagged `send-as-relay-v1.0`
 - [ ] (J) Save the marker contacts in Gmail; live with it for the second half of December
 - [ ] (J) In January, once Google removes it, delete the old "Send mail as" entries in Gmail
 
