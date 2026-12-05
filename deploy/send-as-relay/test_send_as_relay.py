@@ -1,7 +1,9 @@
 """Tests for send_as_relay. Run: python3 -m unittest test_send_as_relay (no network used)."""
 import email
 import email.policy
+import os
 import re
+import smtplib
 import tempfile
 import unittest
 from unittest import mock
@@ -85,11 +87,21 @@ class FakeIMAP:
     """Just enough of Gmail's IMAP, with imaplib's response shapes."""
 
     def __init__(self):
-        self.boxes = {"D": {}, "S": {}, "T": {}, "A": {}}
+        self.boxes = {"D": {}, "S": {}, "T": {}, "A": {}, "INBOX": {}}
         self.next_uid = 100
         self.selected = None
         self.fail_append = False
         self.deleted = set()
+        self.body_fetches = 0
+
+    def login(self, user, password):
+        return "OK", [None]
+
+    def logout(self):
+        return "BYE", [None]
+
+    def response(self, code):
+        return code, [b"7"]
 
     def expunge(self):
         for box, u in list(self.deleted):
@@ -123,6 +135,7 @@ class FakeIMAP:
             out = []
             for i, u in enumerate(uids):
                 raw = box[u]
+                self.body_fetches += "BODY.PEEK[]" in args[1]
                 if "HEADER.FIELDS" in args[1]:
                     wanted = re.search(r"\(([A-Z -]+)\)\]", args[1]).group(1).split()
                     wanted = ["Message-ID" if w == "MESSAGE-ID" else w for w in wanted]
@@ -153,8 +166,39 @@ def make_relay(tmp, **env):
     relay.imap = FakeIMAP()
     relay.folders = {"Drafts": '"D"', "Sent": '"S"', "Trash": '"T"', "All": '"A"'}
     relay.sent_mail = []
-    relay.smtp_send = lambda frm, rcpts, data: relay.sent_mail.append((frm, rcpts, data)) or {}
+    relay.smtp_error = None  # raised by sendmail, after the server took the mail if accepted=True
+    relay.smtp_accepted = False
+    relay.smtp_login_error = None
+    relay.quit_error = None
+    relay.smtp_connect = lambda: FakeSMTP(relay)
     return relay
+
+
+class FakeSMTP:
+    def __init__(self, relay):
+        if relay.smtp_login_error:
+            raise relay.smtp_login_error
+        self.relay = relay
+
+    def sendmail(self, frm, rcpts, data):
+        error = None if b"[send-as-relay]" in data else self.relay.smtp_error  # alerts always go
+        if error and not self.relay.smtp_accepted:
+            raise error
+        self.relay.sent_mail.append((frm, rcpts, data))
+        if error:
+            raise error
+        return {}
+
+    def quit(self):
+        if self.relay.quit_error:
+            raise self.relay.quit_error
+
+    def close(self):
+        pass
+
+
+def alerts(relay):
+    return [data for _, _, data in relay.sent_mail if b"[send-as-relay]" in data]
 
 
 class RelayFlow(unittest.TestCase):
@@ -238,6 +282,158 @@ class RelayFlow(unittest.TestCase):
         self.assertEqual(len(relay.sent_mail), 1)  # just the alert
         self.assertIn(b"draft NOT sent", relay.sent_mail[0][2])
         self.assertEqual(relay.sent_mail[0][1], ["joe.example@gmail.com"])
+
+    # -- at most once (fix 1)
+
+    def send_after_quiet(self, relay):
+        relay.process_drafts()
+        self.clock += 61
+        relay.process_drafts()
+
+    def test_quit_failure_after_accepted_mail_counts_as_sent(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("D", REPLY_DRAFT)
+        relay.quit_error = smtplib.SMTPServerDisconnected("gone")
+        self.send_after_quiet(relay)
+        relay.process_drafts()
+        self.assertEqual(len(relay.sent_mail), 1)
+        self.assertEqual(alerts(relay), [])
+        self.assertEqual(len(relay.imap.boxes["S"]), 1)
+        self.assertEqual(len(relay.imap.boxes["D"]), 0)
+
+    def test_no_answer_after_data_alerts_and_never_retries(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("D", REPLY_DRAFT)
+        relay.smtp_error, relay.smtp_accepted = TimeoutError("timed out"), True
+        self.send_after_quiet(relay)
+        self.clock += 3600
+        relay.process_drafts()
+        relay2 = make_relay(self.tmp)  # and not after a restart either
+        relay2.imap = relay.imap
+        relay2.process_drafts()
+        self.clock += 61
+        relay2.process_drafts()
+        self.assertEqual(len(relay.sent_mail) - len(alerts(relay)), 1)
+        self.assertEqual(relay2.sent_mail, [])
+        self.assertIn(b"MAY have been sent", alerts(relay)[0])
+        self.assertEqual(len(alerts(relay)), 1)
+        self.assertEqual(len(relay.imap.boxes["D"]), 1)  # left for Joe, not filed as sent
+        self.assertEqual(len(relay.imap.boxes["S"]), 0)
+        self.assertEqual(os.listdir(self.tmp), ["state.json"])
+
+    def test_crash_during_send_alerts_on_restart_and_never_retries(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("D", REPLY_DRAFT)
+        relay.smtp_error = KeyboardInterrupt()  # the process dies inside sendmail
+        with self.assertRaises(KeyboardInterrupt):
+            self.send_after_quiet(relay)
+        relay2 = make_relay(self.tmp)
+        relay2.imap = relay.imap
+        relay2.process_drafts()
+        self.clock += 61
+        relay2.process_drafts()
+        self.assertEqual(len(alerts(relay2)), 1)
+        self.assertIn(b"MAY have been sent", alerts(relay2)[0])
+        self.assertEqual(len(relay2.sent_mail), 1)  # just the alert
+        self.assertEqual(len(relay.imap.boxes["D"]), 1)
+
+    def test_temporary_refusal_says_so_and_is_not_retried(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("D", REPLY_DRAFT)
+        relay.smtp_error = smtplib.SMTPDataError(451, b"try later")
+        self.send_after_quiet(relay)
+        self.clock += 61
+        relay.process_drafts()
+        self.assertEqual(len(relay.sent_mail), 1)  # just the alert
+        self.assertIn(b"draft NOT sent", alerts(relay)[0])
+        self.assertIn(b"(temporary)", alerts(relay)[0])
+        self.assertEqual(relay.state.sent, {})
+
+    # -- bodies fetched only to send (fix 3)
+
+    def test_waiting_and_failed_drafts_fetch_headers_only(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("D", REPLY_DRAFT)
+        relay.imap.add("D", b"From: a@gmail.com\r\nTo: as.joe@joeclark.photo\r\nSubject: x\r\n\r\nhi\r\n")
+        relay.process_drafts()
+        self.clock += 30
+        relay.process_drafts()
+        self.assertEqual(relay.imap.body_fetches, 0)
+        self.clock += 31
+        relay.process_drafts()  # both due: the good one is sent, the bad one fails
+        self.assertEqual(relay.imap.body_fetches, 2)
+        for _ in range(5):
+            self.clock += 20
+            relay.process_drafts()
+        self.assertEqual(relay.imap.body_fetches, 2)
+
+    # -- SMTP login failure is the service's fault (fix 4)
+
+    def test_smtp_login_failure_marks_nothing_failed_and_sends_later(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("D", REPLY_DRAFT)
+        relay.smtp_login_error = smtplib.SMTPAuthenticationError(535, b"bad password")
+        relay.process_drafts()
+        self.clock += 61
+        with self.assertRaises(smtplib.SMTPAuthenticationError):
+            relay.process_drafts()
+        self.assertEqual((relay.state.failed, relay.state.sent), ({}, {}))
+        relay.smtp_login_error = None
+        relay.process_drafts()
+        self.assertEqual(len(relay.sent_mail), 1)
+
+    def test_alert_falls_back_to_inbox_when_smtp_is_down(self):
+        relay = make_relay(self.tmp)
+        relay.smtp_login_error = smtplib.SMTPAuthenticationError(535, b"bad password")
+        imap = relay.imap
+        with mock.patch.object(r.imaplib, "IMAP4_SSL", lambda *a, **k: imap):
+            relay.alert("test", "body")
+        self.assertEqual(len(imap.boxes["INBOX"]), 1)
+        self.assertIn(b"[send-as-relay] test", next(iter(imap.boxes["INBOX"].values())))
+
+    # -- failed drafts stay failed while they exist (fix 5)
+
+    def test_failed_draft_kept_while_draft_exists(self):
+        relay = make_relay(self.tmp)
+        relay.imap.add("D", b"From: a@gmail.com\r\nTo: as.joe@joeclark.photo\r\nSubject: x\r\n\r\nhi\r\n")
+        self.send_after_quiet(relay)
+        imap = relay.imap
+        for _ in range(4):  # 160 days of daily-ish polling, with restarts
+            self.clock += 40 * 86400
+            relay = make_relay(self.tmp)
+            relay.imap = imap
+            relay.process_drafts()
+            self.clock += 61
+            relay.process_drafts()
+            relay.state.save()
+        self.assertEqual(len(relay.state.failed), 1)
+        self.assertEqual(relay.sent_mail, [])  # never sent, no second alert
+
+    # -- liveness (fix 6)
+
+    def test_down_alert_once_after_15_minutes_then_recovery_and_heartbeat(self):
+        relay = make_relay(self.tmp, HEARTBEAT_URL="https://hc.example/ping")
+        relay.connect = relay.disconnect = lambda: None
+        good_poll = relay.poll
+        relay.poll = mock.Mock(side_effect=OSError("network down"))
+        with mock.patch.object(r.urllib.request, "urlopen") as ping:
+            waits = []
+            for _ in range(9):  # 5 + 10 + ... + 320 s: the 9th tick is past 15 minutes
+                waits.append(relay.tick())
+                self.clock += waits[-1]
+            self.assertEqual(waits[:4], [5, 10, 20, 40])
+            self.assertEqual(len(alerts(relay)), 1)
+            self.assertIn(b"relay is DOWN", alerts(relay)[0])
+            ping.assert_not_called()
+            relay.poll = good_poll
+            self.assertEqual(relay.tick(), relay.cfg.poll_seconds)
+            self.assertIn(b"working again", alerts(relay)[1])
+            ping.assert_called_once()
+            relay.tick()
+            self.clock += 61
+            relay.tick()
+            self.assertEqual(ping.call_count, 2)  # at most one ping a minute
+        self.assertEqual(len(alerts(relay)), 2)
 
     def test_accidental_send_is_flagged_once(self):
         relay = make_relay(self.tmp)
