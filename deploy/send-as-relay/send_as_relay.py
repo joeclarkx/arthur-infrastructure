@@ -39,6 +39,7 @@ import socket
 import ssl
 import sys
 import time
+import urllib.request
 from email.message import EmailMessage
 
 log = logging.getLogger("send-as-relay")
@@ -50,6 +51,8 @@ DROP_PREFIXES = ("x-gm-", "x-google-", "x-gmail-")
 FETCH_UID_RE = re.compile(rb"UID (\d+)")
 LIST_RE = re.compile(rb'^\((?P<flags>[^)]*)\) (?:"[^"]*"|NIL) (?P<name>.+)$')
 KEEP_DAYS = 30
+DOWN_ALERT_SECONDS = 900  # alert once the relay has failed to poll for this long
+HEARTBEAT_SECONDS = 60
 
 
 class PermanentFailure(Exception):
@@ -78,6 +81,7 @@ class Config:
         self.notify_to = env.get("NOTIFY_TO", "").strip() or self.gmail_user
         self.state_dir = env.get("STATE_DIRECTORY", env.get("STATE_DIR", "./state"))
         self.dry_run = env.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
+        self.heartbeat_url = env.get("HEARTBEAT_URL", "").strip()
         self.identities = parse_identities(need("IDENTITIES"))
         # Optional "reply from the address it was sent to" marker, with a fallback identity.
         self.auto_marker = env.get("AUTO_MARKER", "").strip().lower()
@@ -189,6 +193,11 @@ def parse_list(lines: list[bytes]) -> dict[str, str]:
     return folders
 
 
+def fingerprint(uidvalidity: str, uid: int) -> str:
+    """A draft's identity. IMAP messages never change, and Gmail saves an edit as a new UID."""
+    return hashlib.sha256(f"{uidvalidity}:{uid}".encode()).hexdigest()
+
+
 def parse_fetch(data: list) -> list[tuple[int, bytes]]:
     """imaplib FETCH response -> [(uid, literal bytes)]."""
     out = []
@@ -203,7 +212,12 @@ def parse_fetch(data: list) -> list[tuple[int, bytes]]:
 # --------------------------------------------------------------------------- state
 
 class State:
-    """Survives restarts so a crash between send and cleanup never sends twice."""
+    """Survives restarts so a draft is never sent twice.
+
+    sent[fp] is written before SMTP starts, with "sending" set until the outcome is known.
+    An entry still "sending" after a crash is an uncertain send: alerted, never retried.
+    failed[fp] is refreshed while the draft is still in Drafts, so it expires only once gone.
+    """
 
     def __init__(self, directory: str):
         os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -246,6 +260,10 @@ class Relay:
         self.last_sent_check = 0.0
         self.dry_logged: set[str] = set()
         self.started = time.time()
+        self.last_good = time.time()
+        self.last_heartbeat = 0.0
+        self.down_alerted = False
+        self.backoff = 5
 
     # -- connections
 
@@ -268,11 +286,47 @@ class Relay:
                 pass
         self.imap = None
 
-    def smtp_send(self, from_addr: str, rcpts: list[str], data: bytes) -> dict:
-        with smtplib.SMTP(self.cfg.smtp_host, self.cfg.smtp_port, timeout=60) as smtp:
+    def smtp_connect(self) -> smtplib.SMTP:
+        """A logged-in SMTP connection. Nothing has been sent if this raises."""
+        smtp = smtplib.SMTP(self.cfg.smtp_host, self.cfg.smtp_port, timeout=60)
+        try:
             smtp.starttls(context=ssl.create_default_context())
             smtp.login(self.cfg.smtp_user, self.cfg.smtp_password)
+        except BaseException:
+            smtp.close()
+            raise
+        return smtp
+
+    @staticmethod
+    def smtp_quit(smtp: smtplib.SMTP) -> None:
+        """QUIT after the mail is accepted. Its failure must never look like a failed send."""
+        try:
+            smtp.quit()
+        except Exception as exc:
+            log.info("SMTP QUIT failed after sending (ignored): %s", exc)
+            smtp.close()
+
+    def smtp_send(self, from_addr: str, rcpts: list[str], data: bytes) -> dict:
+        smtp = self.smtp_connect()
+        try:
             return smtp.sendmail(from_addr, rcpts, data)
+        finally:
+            self.smtp_quit(smtp)
+
+    def append_to_inbox(self, data: bytes) -> None:
+        """Alert path that needs no SMTP: put the message straight into the Gmail inbox."""
+        imap = imaplib.IMAP4_SSL(self.cfg.imap_host, 993,
+                                 ssl_context=ssl.create_default_context(), timeout=60)
+        try:
+            imap.login(self.cfg.gmail_user, self.cfg.gmail_password)
+            typ, _ = imap.append("INBOX", "", imaplib.Time2Internaldate(time.time()), data)
+            if typ != "OK":
+                raise RuntimeError("APPEND to INBOX failed")
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
 
     def alert(self, subject: str, body: str) -> None:
         log.warning("ALERT %s: %s", subject, body.replace("\n", " | "))
@@ -287,38 +341,60 @@ class Relay:
         msg["Message-ID"] = email.utils.make_msgid(
             domain=email.utils.parseaddr(from_header)[1].split("@", 1)[1])
         msg.set_content(body + "\n\n-- send-as-relay on Arthur\n")
+        data = msg.as_bytes(policy=email.policy.SMTP)
         try:
-            self.smtp_send(email.utils.parseaddr(from_header)[1], [self.cfg.notify_to],
-                           msg.as_bytes(policy=email.policy.SMTP))
+            self.smtp_send(email.utils.parseaddr(from_header)[1], [self.cfg.notify_to], data)
+            return
         except Exception as exc:  # the alert path must never take the loop down
-            log.error("could not send alert: %s", exc)
+            log.error("could not send alert by SMTP (%s), putting it in the Gmail inbox", exc)
+        try:
+            self.append_to_inbox(data)
+        except Exception as exc:
+            log.error("could not put alert in the Gmail inbox either: %s", exc)
 
     # -- drafts
 
-    def marked_drafts(self) -> list[tuple[int, bytes]]:
-        """UIDs and full bytes of drafts that carry a marker."""
+    def marked_drafts(self) -> list[tuple[str, int, bytes]]:
+        """(fingerprint, UID, headers) of drafts that carry a marker. No bodies: those are
+        fetched only to send, so a draft that waits (failed, or scheduled later) costs little."""
         assert self.imap
         typ, data = self.imap.select(self.folders["Drafts"])
         if typ != "OK" or int(data[0]) == 0:
             return []
-        typ, data = self.imap.uid("FETCH", "1:*", "(UID BODY.PEEK[HEADER.FIELDS (TO CC BCC)])")
-        candidates = []
+        _, validity = self.imap.response("UIDVALIDITY")
+        if not validity or not validity[0]:
+            raise RuntimeError("Drafts has no UIDVALIDITY")
+        typ, data = self.imap.uid("FETCH", "1:*",
+                                  "(UID BODY.PEEK[HEADER.FIELDS (TO CC BCC SUBJECT)])")
+        drafts = []
         for uid, headers in parse_fetch(data):
             msg = email.message_from_bytes(headers, policy=email.policy.default)
             if markers_in(msg, self.cfg.all_markers):
-                candidates.append(uid)
-        drafts = []
-        for uid in candidates:
-            typ, data = self.imap.uid("FETCH", str(uid), "(UID BODY.PEEK[])")
-            drafts += parse_fetch(data)
+                drafts.append((fingerprint(validity[0].decode(), uid), uid, headers))
         return drafts
+
+    def fetch_draft(self, uid: int) -> bytes | None:
+        assert self.imap
+        self.imap.select(self.folders["Drafts"])
+        typ, data = self.imap.uid("FETCH", str(uid), "(UID BODY.PEEK[])")
+        found = parse_fetch(data) if typ == "OK" else []
+        return found[0][1] if found else None
 
     def process_drafts(self) -> None:
         now = time.time()
-        seen = set()
-        for uid, raw in self.marked_drafts():
-            fp = hashlib.sha256(raw).hexdigest()
-            seen.add(fp)
+        drafts = self.marked_drafts()
+        seen = {fp for fp, _, _ in drafts}
+        # Failed drafts still in Drafts stay failed, however old (refreshed daily to save writes).
+        stale = [fp for fp in seen if now - self.state.failed.get(fp, now) > 86400]
+        if stale:
+            self.state.failed.update({fp: now for fp in stale})
+            self.state.save()
+        # A send that never recorded its outcome (crash, kill): it may have gone. Never retry.
+        for fp, entry in list(self.state.sent.items()):
+            if entry.get("sending"):
+                self.fail(fp, entry.get("desc", "(unknown)"),
+                          "the relay stopped in the middle of sending it", maybe_sent=True)
+        for fp, uid, headers in drafts:
             if fp in self.state.sent:
                 self.finish(fp, uid)  # sent before a crash or restart: only clean up
                 continue
@@ -327,9 +403,9 @@ class Relay:
             first = self.pending.setdefault(fp, now)
             if first == now:
                 log.info("marked draft %s seen, sending in %ss if unchanged",
-                         summary(raw), self.cfg.quiet_seconds)
+                         summary(headers), self.cfg.quiet_seconds)
             if now - first >= self.cfg.quiet_seconds:
-                self.send_draft(uid, raw, fp)
+                self.send_draft(uid, fp)
         # An edited draft gets a new fingerprint, so its timer starts again.
         self.pending = {fp: ts for fp, ts in self.pending.items() if fp in seen}
         # Sent but not filed (draft deleted by hand, or append failed earlier).
@@ -337,7 +413,10 @@ class Relay:
             if not entry.get("done") and fp not in seen:
                 self.finish(fp, None)
 
-    def send_draft(self, uid: int, raw: bytes, fp: str) -> None:
+    def send_draft(self, uid: int, fp: str) -> None:
+        raw = self.fetch_draft(uid)
+        if raw is None:
+            return  # deleted or edited since the header fetch
         desc = summary(raw)
         auto_from = ""
         draft = email.message_from_bytes(raw, policy=email.policy.default)
@@ -355,18 +434,32 @@ class Relay:
             self.pending.pop(fp, None)
             self.dry_logged.add(fp)  # memory only, so a real run later still sends it
             return
+        # Connect and log in first. If that fails nothing was sent: the error (network, or a
+        # login failure, which is a fault of the service, not the draft) goes up to run(),
+        # which retries and raises the down alert if it lasts.
+        smtp = self.smtp_connect()
         try:
-            refused = self.smtp_send(from_addr, rcpts, wire)
-        except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError) as exc:
-            self.fail(fp, desc, f"SMTP server refused it: {exc}")
-            return
-        except smtplib.SMTPAuthenticationError as exc:
-            self.fail(fp, desc, f"SMTP login failed, check SMTP_PASSWORD: {exc}")
-            return
-        # Anything else (network, timeout, 4xx) propagates and is retried after reconnecting.
-        with open(self.state.copy_path(fp), "wb") as fh:
-            fh.write(sent_copy)
-        self.state.sent[fp] = {"ts": time.time(), "appended": False, "done": False}
+            # At most once: record the send before it starts. From here a failure is retried
+            # only if the server said no.
+            with open(self.state.copy_path(fp), "wb") as fh:
+                fh.write(sent_copy)
+            self.state.sent[fp] = {"ts": time.time(), "appended": False, "done": False,
+                                   "sending": True, "desc": desc}
+            self.state.save()
+            try:
+                refused = smtp.sendmail(from_addr, rcpts, wire)
+            except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused,
+                    smtplib.SMTPNotSupportedError) as exc:
+                # The server answered no, so it was not sent.
+                temporary = " (temporary)" if 400 <= getattr(exc, "smtp_code", 0) < 500 else ""
+                self.fail(fp, desc, f"SMTP server refused it{temporary}: {exc}")
+                return
+            except Exception as exc:  # no answer (timeout, dropped connection): it may have gone
+                self.fail(fp, desc, f"{type(exc).__name__}: {exc}", maybe_sent=True)
+                return
+        finally:
+            self.smtp_quit(smtp)
+        del self.state.sent[fp]["sending"]
         self.state.save()
         self.pending.pop(fp, None)
         log.info("sent %s from %s to %d recipient(s)", desc, from_addr, len(rcpts))
@@ -460,14 +553,27 @@ class Relay:
         except imaplib.IMAP4.error as exc:
             log.warning("draft left in Bin, could not purge it: %s", exc)
 
-    def fail(self, fp: str, desc: str, reason: str) -> None:
+    def fail(self, fp: str, desc: str, reason: str, maybe_sent: bool = False) -> None:
+        """Alert once and never retry this draft. maybe_sent: the outcome of SMTP is unknown."""
+        self.state.sent.pop(fp, None)
         self.state.failed[fp] = time.time()
         self.state.save()
         self.pending.pop(fp, None)
-        self.alert("draft NOT sent",
-                   f"Draft {desc} was not sent: {reason}\n\n"
-                   "It is still in Drafts. Fix it (any edit makes it a new draft) and it will be "
-                   "picked up again, or remove the marker and send it another way.")
+        try:
+            os.remove(self.state.copy_path(fp))
+        except FileNotFoundError:
+            pass
+        if maybe_sent:
+            self.alert("draft MAY have been sent",
+                       f"Draft {desc} may or may not have gone out: {reason}\n\n"
+                       "It was not retried, so it went once at most. It is still in Drafts and "
+                       "was not filed in Sent. Check with the recipient. To send it (again), make "
+                       "any edit to the draft; otherwise delete it.")
+        else:
+            self.alert("draft NOT sent",
+                       f"Draft {desc} was not sent: {reason}\n\n"
+                       "It is still in Drafts. Fix it (any edit makes it a new draft) and it will "
+                       "be picked up again, or remove the marker and send it another way.")
 
     # -- accidental sends from gmail.com
 
@@ -504,20 +610,42 @@ class Relay:
             self.check_sent_folder()
             self.last_sent_check = time.time()
 
-    def run(self) -> None:
-        backoff = 5
-        while True:
+    def tick(self) -> float:
+        """Connect if needed and poll once. Returns the seconds to wait before the next tick."""
+        try:
+            if self.imap is None:
+                self.connect()
+            self.poll()
+        except (imaplib.IMAP4.error, OSError, smtplib.SMTPException, RuntimeError) as exc:
+            wait, self.backoff = self.backoff, min(self.backoff * 2, 600)
+            log.error("%s: %s; reconnecting in %ss", type(exc).__name__, exc, wait)
+            self.disconnect()
+            down = time.time() - self.last_good
+            if down >= DOWN_ALERT_SECONDS and not self.down_alerted:
+                self.down_alerted = True
+                self.alert("relay is DOWN",
+                           f"No good poll for {down / 60:.0f} minutes. Marked drafts are not being "
+                           f"sent. Last error: {type(exc).__name__}: {exc}\n\n"
+                           "Until it is fixed, send from Private Email webmail. Runbook: "
+                           "docs/send-as-relay.md in arthur-infrastructure.")
+            return wait
+        self.backoff = 5
+        self.last_good = time.time()
+        if self.down_alerted:
+            self.down_alerted = False
+            self.alert("relay is working again", "Polling works again. Check Drafts for anything "
+                       "that should have gone while it was down.")
+        if self.cfg.heartbeat_url and time.time() - self.last_heartbeat >= HEARTBEAT_SECONDS:
+            self.last_heartbeat = time.time()
             try:
-                if self.imap is None:
-                    self.connect()
-                self.poll()
-                backoff = 5
-                time.sleep(self.cfg.poll_seconds)
-            except (imaplib.IMAP4.error, OSError, smtplib.SMTPException, RuntimeError) as exc:
-                log.error("%s: %s; reconnecting in %ss", type(exc).__name__, exc, backoff)
-                self.disconnect()
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 600)
+                urllib.request.urlopen(self.cfg.heartbeat_url, timeout=10).close()
+            except Exception as exc:
+                log.warning("heartbeat ping failed: %s", exc)
+        return self.cfg.poll_seconds
+
+    def run(self) -> None:
+        while True:
+            time.sleep(self.tick())
 
 
 # --------------------------------------------------------------------------- CLI
@@ -532,10 +660,8 @@ def main(argv: list[str]) -> int:
         relay.connect()
         drafts = relay.marked_drafts()
         log.info("%d marked draft(s) in Drafts: %s", len(drafts),
-                 ", ".join(summary(raw) for _, raw in drafts) or "-")
-        with smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=60) as smtp:
-            smtp.starttls(context=ssl.create_default_context())
-            smtp.login(cfg.smtp_user, cfg.smtp_password)
+                 ", ".join(summary(headers) for _, _, headers in drafts) or "-")
+        relay.smtp_quit(relay.smtp_connect())
         log.info("SMTP login to %s:%s OK", cfg.smtp_host, cfg.smtp_port)
         relay.disconnect()
         return 0

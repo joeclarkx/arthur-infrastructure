@@ -23,6 +23,7 @@ fi
 
 # Settings added after first install: append if missing, never touch existing values.
 grep -q '^AUTO_MARKER=' "$ENV_FILE" || printf '\n# Reply from the address the original was sent to.\nAUTO_MARKER=as.reply@joeclark.photo\nAUTO_DEFAULT=as.studio@joeclark.photo\n' >> "$ENV_FILE"
+grep -q '^HEARTBEAT_URL=' "$ENV_FILE" || printf '\n# healthchecks.io ping URL (empty: no heartbeat).\nHEARTBEAT_URL=\n' >> "$ENV_FILE"
 
 install -m 644 "$HERE/send-as-relay.service" /etc/systemd/system/send-as-relay.service
 systemctl daemon-reload

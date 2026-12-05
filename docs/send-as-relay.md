@@ -27,18 +27,34 @@ edit restarts the timer.
 If Send is pressed by habit, Gmail sends it from gmail.com and the marker address gets a
 copy (Bcc hides that from recipients). The relay spots it in Sent and emails an alert.
 Failed drafts (two markers, no other recipients, SMTP refusal) also raise an alert and stay
-in Drafts.
+in Drafts. They are never retried: edit the draft (it then counts as new) or delete it.
+
+"Draft MAY have been sent" means SMTP gave no answer after the mail was handed over (timeout,
+dropped connection, or the relay stopped mid-send). The relay sends at most once, so it does
+not retry: check with the recipient, then edit the draft to send it again, or delete it.
+
+"Relay is DOWN" comes after 15 minutes without a good poll. If SMTP is what failed, the alert
+is put straight into the Gmail inbox over IMAP instead. If Arthur or the service is down, the
+healthchecks.io heartbeat emails instead. Until it is fixed, send from Private Email webmail.
 
 ## How it works
 
 Python standard library only, one process, systemd unit `send-as-relay` (user `sendas`).
-It polls Gmail over IMAP every 20s with an app password. Marked drafts are fingerprinted
-(sha256 of the raw draft); a fingerprint unchanged for `QUIET_SECONDS` is sent. Outgoing
+It polls Gmail over IMAP every 20s with an app password, fetching only the To, Cc, Bcc and
+Subject of drafts. A marked draft is identified by its IMAP UID (Gmail saves every edit as a
+new message, so a new UID); one that stays for `QUIET_SECONDS` is fetched in full and sent. Outgoing
 mail: marker stripped, From set, new Message-ID on joeclark.photo, Bcc removed from the
 wire copy, In-Reply-To/References kept. SMTP is `mail.privateemail.com:587` with the
 studio@ login (billing@ and joe@ are aliases). The send is written to
-`/var/lib/send-as-relay/state.json` before the Sent copy and the draft move, so a crash or
-restart finishes the cleanup without sending twice.
+`/var/lib/send-as-relay/state.json` as "sending" after the SMTP login and before the mail is
+handed over, then as sent once the server accepts it. A crash or restart finishes the cleanup
+of a sent draft without sending it again; one still marked "sending" raises "MAY have been
+sent" and is never retried. QUIT failing after the server accepted the mail does not matter.
+An SMTP login failure is the service's fault, not the draft's: nothing is marked failed, the
+relay retries with backoff and raises "relay is DOWN" if it lasts.
+
+After each good poll (at most once a minute) the relay requests `HEARTBEAT_URL`, a
+healthchecks.io check (period 1 minute, grace 10 minutes) that emails if the pings stop.
 
 Secrets: `/etc/send-as-relay.env` (root, 600, not in git). Template: `env.example`.
 
@@ -75,5 +91,7 @@ ssh hetzner "systemctl status send-as-relay; journalctl -u send-as-relay -n 50 -
 ```
 
 Logs carry subjects and recipient counts, never bodies or addresses beyond the sender.
-Gmail app password revoked or changed: update the env file and restart. Tests run locally
+Gmail app password revoked or changed: update the env file and restart. To test the down
+alert, `systemctl stop send-as-relay`: the healthchecks.io email should arrive within about
+11 minutes; start it again afterwards. Tests run locally
 with `cd deploy/send-as-relay && python3 -m unittest test_send_as_relay`.
