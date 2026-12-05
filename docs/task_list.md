@@ -30,30 +30,8 @@ joeclark.photo. See Known Issues.
 ## To Do
 
 ### send-as-relay (Gmail "Send as" replacement, before January 2027)
-Live since 2026-12-01. Runbook: `docs/send-as-relay.md`.
-- [x] Gmail app password and studio@ password in `/etc/send-as-relay.env`
-- [x] `--check`: Gmail IMAP (Drafts/Sent/Bin found) and Private Email SMTP login OK
-- [x] `--test-identities`: studio@, billing@, joe@ all send; SPF, DKIM, DMARC pass
-- [x] Dry run from the Android app: marker in **Bcc** is seen over IMAP
-- [x] Accidental Send detected in Sent and alerted (seen in dry run)
-- [x] Live: two replies sent, threaded in Gmail Sent, drafts removed
-- [x] Binned drafts now purged (thread showed "1 message in Bin"); deployed and confirmed 2026-12-01
-- [x] Auto marker `as.reply@` (reply from the address the original was sent to): deployed and
-      confirmed by Joe 2026-12-01
-- [ ] **Per-address signatures in the relay** (replaces Gmail switching signature with the From
-      address, which goes with "Send as" in January). The relay appends the identity's HTML
-      signature (and a plain-text version) at send time, above the quoted text in replies, so
-      it works with `as.reply@` and on the phone. Source: joeclark-prod
-      `joeclark.photo/design-system/email-signature.html` (long + simple variants). Waiting on:
-      (J) screenshot of Gmail Settings > Signature showing which signature belongs to which address,
-      new mail vs replies, and "insert before quoted text". Before January, (J) save copies of the
-      current Gmail signatures. On go-live, set Gmail's own signature to "No signature" (web and
-      Android app) so mail does not get two.
-- [ ] (J) Optional: shorten the delay, e.g. `QUIET_SECONDS=45`, `POLL_SECONDS=10` in
-      `/etc/send-as-relay.env`, then restart (command in the 2026-12-01 session; no redeploy needed)
-- [ ] (J) Tag the release (this session could not push tags): `git pull && git tag -a send-as-relay-v1.0 -m "send-as-relay v1.0" && git push origin send-as-relay-v1.0`
-- [ ] (J) Save the marker contacts in Gmail; live with it for the second half of December
-- [ ] (J) In January, once Google removes it, delete the old "Send mail as" entries in Gmail
+Live since 2026-12-01. Runbook: `docs/send-as-relay.md`. Its tasks are tracked in Joe's private
+`outbox` repo (`docs/tasks.md`), not here.
 
 ### Immediate (post-install)
 - [ ] Umami MCP: create an API key (Settings -> API keys), then register `https://umami.joeclark.photo/mcp` in Claude Code with header `Authorization: Bearer umami_<key>`. `/mcp` is enabled on the server (401 without a key)
